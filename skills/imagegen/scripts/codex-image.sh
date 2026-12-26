@@ -28,6 +28,7 @@ usage: codex-image.sh --prompt "image description" [--out /path/final.png] [opti
                         on a flat chroma-key background and keys it out locally.
       --key-color HEX   Chroma key to use with --transparent. Default #00ff00. Use
                         #ff00ff for green subjects.
+      --timeout SEC     Give up after this many seconds. Default 900. 0 = no limit.
       --log PATH        Where to write the event log. Default: a temp file.
       --keep-log        Keep the log even on success.
       --model MODEL     Codex model. Default: whatever your config.toml uses.
@@ -46,6 +47,7 @@ OUT=""
 LOG=""
 KEEP_LOG=0
 MODEL=""
+TIMEOUT=900
 TRANSPARENT=0
 KEY_COLOR="#00ff00"
 EDIT_FILE=""
@@ -60,6 +62,7 @@ while [ $# -gt 0 ]; do
     --edit)      [ $# -ge 2 ] || die "--edit requires a value";   EDIT_FILE="$2"; shift 2 ;;
     --log)       [ $# -ge 2 ] || die "--log requires a value";    LOG="$2";    shift 2 ;;
     --model)     [ $# -ge 2 ] || die "--model requires a value";  MODEL="$2";  shift 2 ;;
+    --timeout)   [ $# -ge 2 ] || die "--timeout requires a value"; TIMEOUT="$2"; shift 2 ;;
     --keep-log)  KEEP_LOG=1; shift ;;
     --transparent) TRANSPARENT=1; shift ;;
     --key-color) [ $# -ge 2 ] || die "--key-color requires a value"; KEY_COLOR="$2"; shift 2 ;;
@@ -67,6 +70,10 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument: $1" ;;
   esac
 done
+
+case "$TIMEOUT" in
+  ''|*[!0-9]*) die "--timeout must be a whole number of seconds, got: $TIMEOUT" ;;
+esac
 
 if [ -n "$PROMPT_FILE" ]; then
   [ -n "$PROMPT" ] && die "use --prompt OR --prompt-file, not both"
@@ -149,13 +156,29 @@ if [ -z "$LOG" ]; then
 fi
 MSG_FILE=$(mktemp "${TMPDIR:-/tmp}/codex-image-msg-XXXXXX")
 
+CODEX_PID=""
+stop_codex() {
+  [ -n "$CODEX_PID" ] && kill -0 "$CODEX_PID" 2>/dev/null || return 0
+  kill "$CODEX_PID" 2>/dev/null
+  for _ in 1 2 3 4 5; do
+    kill -0 "$CODEX_PID" 2>/dev/null || return 0
+    sleep 1
+  done
+  kill -9 "$CODEX_PID" 2>/dev/null
+  return 0
+}
+
 cleanup() {
+  # If this script is stopped halfway, do not leave Codex running behind it.
+  stop_codex
   rm -f "$MSG_FILE"
   if [ "$KEEP_LOG" -eq 0 ] && [ "${SUCCESS:-0}" -eq 1 ]; then
     rm -f "$LOG"
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 # Naming the destination is what makes this work headlessly.
 # Without a named destination, Codex's imagegen skill treats the request as
@@ -215,9 +238,37 @@ CODEX_ARGS+=(--json --sandbox workspace-write --skip-git-repo-check
 [ -n "$MODEL" ] && CODEX_ARGS+=(-m "$MODEL")
 
 set +e
-codex "${CODEX_ARGS[@]}" "$FULL_PROMPT" >"$LOG" 2>&1
+# stdin must be closed. When the script runs in the background with a pipe left
+# open, `codex exec` prints "Reading additional input from stdin..." and waits forever.
+codex "${CODEX_ARGS[@]}" "$FULL_PROMPT" </dev/null >"$LOG" 2>&1 &
+CODEX_PID=$!
+# Poll instead of using `timeout`, which older macOS versions do not ship.
+TIMED_OUT=0
+START=$SECONDS
+while kill -0 "$CODEX_PID" 2>/dev/null; do
+  if [ "$TIMEOUT" -gt 0 ] && [ $((SECONDS - START)) -ge "$TIMEOUT" ]; then
+    TIMED_OUT=1
+    stop_codex
+    break
+  fi
+  sleep 1
+done
+wait "$CODEX_PID" 2>/dev/null
 CODEX_EXIT=$?
+CODEX_PID=""
 set -e
+
+# If the file is already there, only Codex's goodbye was stuck: carry on below.
+if [ "$TIMED_OUT" -eq 1 ] && [ ! -s "$GEN_TARGET" ]; then
+  {
+    printf 'error: no image after %s seconds, so Codex was stopped.\n' "$TIMEOUT"
+    printf 'Last lines of the log:\n'
+    tail -n 3 "$LOG" | cut -c1-300 | sed 's/^/  /'
+    printf '\nfull log: %s\n' "$LOG"
+  } >&2
+  KEEP_LOG=1
+  exit 1
+fi
 
 # The file on disk is the source of truth, not the model's answer.
 # Codex exits 0 even when it generated no image at all.
