@@ -67,7 +67,7 @@ prompt file can keep notes, alternatives, or a human-readable variant alongside 
 No fence: the whole file. Accepts `-` for stdin.
 
 Other options: `--ref <file>` (reference image, repeatable), `--model`, `--log`,
-`--keep-log`. Without `--out`, saves to `./<slug>-<timestamp>.png`.
+`--keep-log`, `--timeout <seconds>` (default 900). Without `--out`, saves to `./<slug>-<timestamp>.png`.
 
 ## Rules
 
@@ -85,7 +85,8 @@ Other options: `--ref <file>` (reference image, repeatable), `--model`, `--log`,
 - **No overwriting**: if `--out` exists, the script fails on purpose. Use a new name
   (`hero-v2.png`) to iterate.
 - On failure the script keeps the log and points to it on stderr. Read the log before
-  retrying.
+  retrying. If Codex gets stuck, the script stops it at `--timeout` and fails with the
+  last lines of the log.
 
 ## Writing the prompt
 
